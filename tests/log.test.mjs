@@ -136,3 +136,24 @@ test('card: a crash while drawing shows a way to report it, with the error logge
   await waitFor(() => reader.sd.has(lib.LOG_PATH));
   assert.match(reader.readText(lib.LOG_PATH), /ERROR render[^\n]*\nselect is broken\nstack:/);
 });
+
+test('log: redacts Cloudflare Access Client ID and Secret and notes it in the report', async () => {
+  const cfCfg = { ...CFG, cf_client_id: 'my-cf-id.access', cf_client_secret: 'my-cf-secret-xyz' };
+  const { lib, reader } = setup({ '/.cp-orbit/config.json': JSON.stringify(cfCfg) });
+
+  const redWithCfg = lib.redact('headers CF-Access-Client-Id: my-cf-id.access secret my-cf-secret-xyz', cfCfg, SECRETS.deviceId);
+  assert.equal(redWithCfg.includes(cfCfg.cf_client_id), false);
+  assert.equal(redWithCfg.includes(cfCfg.cf_client_secret), false);
+  assert.equal(redWithCfg, 'headers CF-Access-Client-Id: <cf-client-id> secret <cf-secret>');
+  assert.equal(lib.redact(redWithCfg, cfCfg, SECRETS.deviceId), redWithCfg, 'redacting again preserves placeholders');
+
+  const redNoCfg = lib.redact('CF-Access-Client-Id: raw-id CF-Access-Client-Secret=raw-sec "cf_client_secret":"json-sec"');
+  assert.equal(redNoCfg, 'CF-Access-Client-Id: <cf-client-id> CF-Access-Client-Secret=<cf-secret> "cf_client_secret":"<cf-secret>"');
+
+  const log = lib.createLog(reader.api, { cfg: cfCfg, deviceId: SECRETS.deviceId });
+  log.add('WARN', 'save', 'failed with ' + cfCfg.cf_client_id + ' and ' + cfCfg.cf_client_secret);
+  const report = await lib.buildReport(reader.api, log, { cfg: null, deviceId: SECRETS.deviceId });
+  assert.match(report, /Connection saved: yes, Cloudflare Access: yes, download folder \/Books\/BookOrbit/);
+  assert.equal(report.includes(cfCfg.cf_client_id), false);
+  assert.equal(report.includes(cfCfg.cf_client_secret), false);
+});

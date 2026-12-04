@@ -44,6 +44,10 @@ export function fakeReader({ bookorbit, files = {}, settings, status, web = {} }
       koSyncBehavior: { key: 'koSyncBehavior', type: 'enum', value: 0, options: ['Ask every time', 'Smart'] },
       // Off/On enums come back as toggles without options (CrossPointWebServer::handleGetSettings).
       koSyncClippings: { key: 'koSyncClippings', type: 'toggle', value: 1 },
+      koHeader1Name: { key: 'koHeader1Name', type: 'string', value: '' },
+      koHeader1Value: { key: 'koHeader1Value', type: 'string', value: null, hasPassword: false },
+      koHeader2Name: { key: 'koHeader2Name', type: 'string', value: '' },
+      koHeader2Value: { key: 'koHeader2Value', type: 'string', value: null, hasPassword: false },
     },
     status: status || { device: 'picco', deviceId: 'a'.repeat(64) },
     readText: (p) => (sd.has(p) ? dec.decode(sd.get(p)) : null),
@@ -94,7 +98,7 @@ export function fakeReader({ bookorbit, files = {}, settings, status, web = {} }
         err.status = 502;
         throw err;
       }
-      return { status: r.status, headers: [], body: r.body };
+      return { status: r.status, headers: r.headers || [], body: r.body };
     },
     async writeFile(path, b64) {
       if (reader.failWrites && reader.failWrites(path)) {

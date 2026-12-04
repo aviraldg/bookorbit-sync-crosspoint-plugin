@@ -722,9 +722,9 @@
     return m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : null;
   }
 
-  function normalizeServer(input) {
+  function normalizeServer(input, defaultHttps) {
     let s = String(input || '').trim().replace(/\/+$/, '');
-    if (s && !/^https?:\/\//i.test(s)) s = 'http://' + s;
+    if (s && !/^https?:\/\//i.test(s)) s = (defaultHttps ? 'https://' : 'http://') + s;
     s = s.replace(/\/api\/v1\/koreader$/i, '').replace(/\/api\/v1$/i, '');
     try {
       const url = new URL(s);
@@ -760,10 +760,19 @@
   /** A problem with what the user entered or chose, not a fault: shown on the card, never logged. */
   const userError = (message) => Object.assign(new Error(message), { expected: true });
 
+  const CF_ID_HEADER = 'CF-Access-Client-Id';
+  const CF_SECRET_HEADER = 'CF-Access-Client-Secret';
+  const hasCfAuth = (c) => Boolean(c && c.cf_client_id && c.cf_client_secret);
+  const cfHeaders = (c) => (hasCfAuth(c) ? { [CF_ID_HEADER]: c.cf_client_id, [CF_SECRET_HEADER]: c.cf_client_secret } : {});
+
   /** BookOrbit's KOReader plugin API through the reader's relay (header auth, no tokens). */
   function boClient(api, cfg) {
     const headers = (json) =>
-      Object.assign({ 'x-auth-user': cfg.user, 'x-auth-key': cfg.key, accept: 'application/json' }, json ? { 'Content-Type': 'application/json' } : {});
+      Object.assign(
+        { 'x-auth-user': cfg.user, 'x-auth-key': cfg.key, accept: 'application/json' },
+        cfHeaders(cfg),
+        json ? { 'Content-Type': 'application/json' } : {}
+      );
 
     // The relay caps answers at 64KB; /api/fetch streams any size to the SD card instead.
     async function viaSd(method, url, hdrs, payload) {
@@ -779,6 +788,9 @@
     }
 
     async function call(method, path, data) {
+      if (hasCfAuth(cfg) && /^http:\/\//i.test(String(cfg.server || ''))) {
+        throw userError('Cloudflare Access requires an https:// server address so your service token is not sent in cleartext.');
+      }
       const url = cfg.server + path;
       const payload = data === undefined ? '' : JSON.stringify(data);
       const hdrs = headers(data !== undefined);
@@ -806,9 +818,26 @@
       if (status <= 0) throw fail('The reader could not reach BookOrbit at ' + cfg.server + '.', status);
       if (status >= 300 && status < 400) {
         const loc = (res.headers || []).find(([k]) => String(k).toLowerCase() === 'location');
+        if (loc && /cloudflareaccess\.com|\/cdn-cgi\/access\//i.test(loc[1])) {
+          throw Object.assign(
+            fail(
+              hasCfAuth(cfg)
+                ? 'Cloudflare Access redirected to sign-in instead of accepting the service token. Check the Client ID and Client Secret, and make sure your Cloudflare Access policy uses a Service Auth action.'
+                : 'This server is behind Cloudflare Access. Open Cloudflare Access (optional) and enter a service token (Client ID and Client Secret).',
+              status
+            ),
+            { authWarn: true }
+          );
+        }
         throw fail('BookOrbit redirected the request' + (loc ? ' to ' + loc[1] : '') + '. Use that address as the server URL.', status);
       }
-      if (status === 401 || status === 403) throw fail('BookOrbit refused the login (HTTP ' + status + '). Check the KOReader sync username and password, and that sync is enabled for it.', status, res.body);
+      if (status === 401 || status === 403) {
+        let msg = 'BookOrbit refused the login (HTTP ' + status + '). Check the KOReader sync username and password, and that sync is enabled for it.';
+        if (status === 403 && (hasCfAuth(cfg) || /cloudflare/i.test(String(res.body || '')))) {
+          msg += ' If the server is behind Cloudflare Access, also check the Client ID, Client Secret and Service Auth policy.';
+        }
+        throw fail(msg, status, res.body);
+      }
       if (status === 404 && path.startsWith(KO + '/users')) throw fail('No BookOrbit KOReader API at ' + cfg.server + '. Check the server URL.', status, res.body);
       if (status < 200 || status >= 300) throw fail('BookOrbit returned HTTP ' + status + (json && json.message ? ': ' + json.message : '') + '.', status, res.body);
       return json;
@@ -845,6 +874,8 @@
     return map;
   }
 
+  const isCfHeader = (name) => /^cf-access-client-(id|secret)$/i.test(String(name || '').trim());
+
   /**
    * Points the reader's own KOReader sync (progress) at BookOrbit through POST /api/settings.
    * Enum values are firmware indices, which are persisted append-only (src/SettingsList.cpp):
@@ -852,9 +883,21 @@
    * koSyncOnSleep (Off=0/On=1) arrived after 2.0.0: it uploads the position at sleep unless BookOrbit is further
    * ahead (firmware src/sync/SyncOnSleep.cpp). Firmware without it is reported as sleep: 'unsupported'.
    */
-  async function applyKosync(cfg, password, ask, confirmFn, sleepSync) {
+  async function applyKosync(cfg, password, ask, confirmFn, sleepSync, ownedCf) {
     const target = cfg.server + KO;
-    const current = await getSettings(['koServerUrl', 'koUsername', 'koServerType', 'koMatchMethod', 'koSyncBehavior', 'koSyncClippings', 'koSyncOnSleep']);
+    const current = await getSettings([
+      'koServerUrl',
+      'koUsername',
+      'koServerType',
+      'koMatchMethod',
+      'koSyncBehavior',
+      'koSyncClippings',
+      'koSyncOnSleep',
+      'koHeader1Name',
+      'koHeader1Value',
+      'koHeader2Name',
+      'koHeader2Value',
+    ]);
     if (!current || !current.koServerUrl) throw new Error('This firmware does not offer KOReader sync settings to plugins.');
     const existing = String(current.koServerUrl.value || '').replace(/\/+$/, '');
     if (existing && existing !== target && !confirmFn('The reader\'s progress sync points at ' + existing + '. Replace it with BookOrbit?')) {
@@ -872,9 +915,71 @@
     }
     const sleep = choices(current.koSyncOnSleep) === 2 ? 'set' : 'unsupported';
     if (sleep === 'set') update.koSyncOnSleep = sleepSync ? 1 : 0;
+
+    const ownsCf = ownedCf === undefined ? Boolean(cfg && cfg.cf_kosync) : Boolean(ownedCf);
+    const hasHeaderSettings = Boolean(current.koHeader1Name && current.koHeader1Value && current.koHeader2Name && current.koHeader2Value);
+    let cfHeadersState = 'none';
+    if (hasCfAuth(cfg)) {
+      if (hasHeaderSettings) {
+        const h1 = String(current.koHeader1Name.value || '').trim();
+        const h2 = String(current.koHeader2Name.value || '').trim();
+        if ((h1 || h2) && !ownsCf && !confirmFn('The reader\'s progress sync already has custom HTTP headers. Replace them with the Cloudflare Access token?')) {
+          cfHeadersState = 'declined';
+        } else {
+          update.koHeader1Name = CF_ID_HEADER;
+          update.koHeader1Value = cfg.cf_client_id;
+          update.koHeader2Name = CF_SECRET_HEADER;
+          update.koHeader2Value = cfg.cf_client_secret;
+          cfHeadersState = 'set';
+        }
+      } else {
+        cfHeadersState = 'unsupported';
+      }
+    } else if (hasHeaderSettings && ownsCf) {
+      if (isCfHeader(current.koHeader1Name.value)) {
+        update.koHeader1Name = '';
+        update.koHeader1Value = '';
+        cfHeadersState = 'cleared';
+      }
+      if (isCfHeader(current.koHeader2Name.value)) {
+        update.koHeader2Name = '';
+        update.koHeader2Value = '';
+        cfHeadersState = 'cleared';
+      }
+    }
+
     const r = await fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(update) });
     if (!r.ok) throw new Error('The reader refused the sync settings (HTTP ' + r.status + ').');
-    return { update, skipped, passwordKept: !password, sleep };
+    return { update, skipped, passwordKept: !password, sleep, cfHeaders: cfHeadersState };
+  }
+
+  /** Keeps cp-orbit-owned Cloudflare Access headers in CrossPoint's KOSync settings synced on rotation or removal. */
+  async function syncKosyncCfHeaders(nextCfg, ownedCf) {
+    if (!ownedCf) return 'none';
+    const current = await getSettings(['koHeader1Name', 'koHeader1Value', 'koHeader2Name', 'koHeader2Value']);
+    if (!current || !current.koHeader1Name || !current.koHeader1Value || !current.koHeader2Name || !current.koHeader2Value) {
+      return 'unsupported';
+    }
+    const update = {};
+    if (hasCfAuth(nextCfg)) {
+      update.koHeader1Name = CF_ID_HEADER;
+      update.koHeader1Value = nextCfg.cf_client_id;
+      update.koHeader2Name = CF_SECRET_HEADER;
+      update.koHeader2Value = nextCfg.cf_client_secret;
+    } else {
+      if (isCfHeader(current.koHeader1Name.value)) {
+        update.koHeader1Name = '';
+        update.koHeader1Value = '';
+      }
+      if (isCfHeader(current.koHeader2Name.value)) {
+        update.koHeader2Name = '';
+        update.koHeader2Value = '';
+      }
+    }
+    if (!Object.keys(update).length) return 'none';
+    const r = await fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(update) });
+    if (!r.ok) throw new Error('The reader refused the sync settings (HTTP ' + r.status + ').');
+    return hasCfAuth(nextCfg) ? 'set' : 'cleared';
   }
 
   // ---------------------------------------------------------------- shelves
@@ -909,6 +1014,51 @@
   }
 
   const shelvesOf = (device) => ((device.browse && device.browse.lists) || []).filter((l) => l.shelf);
+
+  /** Adds or removes Cloudflare Access header templates in device.json without storing secrets there. */
+  function withDeviceAuth(device, enabled) {
+    const patchHeaders = (hdrs) => {
+      const next = Object.assign({}, hdrs || {});
+      if (enabled) {
+        next[CF_ID_HEADER] = '{cfg.cf_client_id}';
+        next[CF_SECRET_HEADER] = '{cfg.cf_client_secret}';
+      } else {
+        delete next[CF_ID_HEADER];
+        delete next[CF_SECRET_HEADER];
+      }
+      return next;
+    };
+    const out = Object.assign({}, device);
+    if (device.browse) {
+      out.browse = Object.assign({}, device.browse, { headers: patchHeaders(device.browse.headers) });
+      if ('lists_headers' in device.browse) out.browse.lists_headers = patchHeaders(device.browse.lists_headers);
+    }
+    if (device.download) {
+      out.download = Object.assign({}, device.download, { headers: patchHeaders(device.download.headers) });
+    }
+    if (device.events && device.events['reader.session'] && device.events['reader.session'].request) {
+      const rs = device.events['reader.session'];
+      out.events = Object.assign({}, device.events, {
+        'reader.session': Object.assign({}, rs, {
+          request: Object.assign({}, rs.request, { headers: patchHeaders(rs.request.headers) }),
+        }),
+      });
+    }
+    if (enabled && shelvesOf(out).length && utf8(JSON.stringify(out)).length > MANIFEST_MAX) {
+      return mergeShelves(out, shelvesOf(out)).device;
+    }
+    return out;
+  }
+
+  /** Keeps device.json's Cloudflare Access header templates matched to cfg; writes only on change. */
+  async function syncDeviceAuth(api, cfg) {
+    const device = await readJson(api.dir + '/device.json');
+    if (!device || !device.browse) return false;
+    const next = withDeviceAuth(device, hasCfAuth(cfg));
+    if (JSON.stringify(device) === JSON.stringify(next)) return false;
+    await writeJson(api, api.dir + '/device.json', next);
+    return true;
+  }
 
   /** Mirrors the server's libraries, collections and SmartScopes into the catalog; writes only on change. */
   async function syncShelves(api, bo) {
@@ -1291,7 +1441,7 @@
 
   const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-  /** Takes out what a log posted on GitHub must never show: the key, username, server and device ID. */
+  /** Takes out what a log posted on GitHub must never show: the key, Cloudflare token, username, server and device ID. */
   function redact(text, cfg, deviceId) {
     let out = String(text);
     const swap = (value, label, wholeWord) => {
@@ -1302,6 +1452,8 @@
     };
     const c = cfg || {};
     swap(c.key, '<key>');
+    swap(c.cf_client_secret, '<cf-secret>');
+    swap(c.cf_client_id, '<cf-client-id>');
     swap(deviceId, '<device-id>');
     swap(c.device_id, '<device-id>');
     if (c.server) {
@@ -1316,7 +1468,10 @@
     }
     if (c.user && String(c.user).length >= 3) swap(c.user, '<user>', true); // shorter names are too common to swap safely
     if (typeof location !== 'undefined' && location.host) swap(location.host, '<reader>'); // the reader's own address, in stack frames
-    return out.replace(/("?x-auth-key"?\s*[:=]\s*"?)[0-9a-f]{32}/gi, '$1<key>');
+    return out
+      .replace(/("?x-auth-key"?\s*[:=]\s*"?)[0-9a-f]{32}/gi, '$1<key>')
+      .replace(/("?(?:cf-access-client-secret|cf_client_secret)"?\s*[:=]\s*"?)(?!<)[^\s"',}]+/gi, '$1<cf-secret>')
+      .replace(/("?(?:cf-access-client-id|cf_client_id)"?\s*[:=]\s*"?)(?!<)[^\s"',}]+/gi, '$1<cf-client-id>');
   }
 
   /**
@@ -1412,7 +1567,7 @@
       'Firmware: ' + (st.firmwareFamily || '?') + ' ' + (st.version || '?') + ', device ' + (st.device || '?') + ', free memory ' + (st.freeHeap || '?') + ' bytes, up ' + (st.uptime || '?') + ' s',
       'Browser: ' + (typeof navigator !== 'undefined' && navigator.userAgent ? navigator.userAgent : '?'),
       'Plugin folder: ' + api.dir,
-      'Connection saved: ' + (cfg && cfg.server && cfg.key ? 'yes' : 'no') + (cfg && cfg.dest_dir ? ', download folder ' + cfg.dest_dir : ''),
+      'Connection saved: ' + (cfg && cfg.server && cfg.key ? 'yes' : 'no') + (hasCfAuth(cfg) ? ', Cloudflare Access: yes' : '') + (cfg && cfg.dest_dir ? ', download folder ' + cfg.dest_dir : ''),
       'Reader progress sync: ' + koTarget + ', type ' + value(ko && ko.koServerType) + ', matching ' + value(ko && ko.koMatchMethod) + ', when positions differ ' + value(ko && ko.koSyncBehavior) + ', clipping sync ' + value(ko && ko.koSyncClippings),
       'Catalog lists: ' + (browse.lists || []).filter((l) => l.shelf).length + ' from BookOrbit' + (browse.lists_url ? ', libraries fetched live' : ''),
       'Reading sessions waiting to be sent: ' + (outbox ? dec.decode(outbox).split('\n').filter((l) => l.trim()).length : 0),
@@ -1569,7 +1724,7 @@
     const fail = (node, op, e, context) => {
       say(node, e.message, 'error');
       if (e.expected) return;
-      log.add(e.status === 401 || e.status === 403 ? 'WARN' : 'ERROR', op, e, context);
+      log.add(e.status === 401 || e.status === 403 || e.authWarn ? 'WARN' : 'ERROR', op, e, context);
       showLogStats();
     };
 
@@ -1579,10 +1734,20 @@
       user: el('input', { type: 'text', autocomplete: 'username' }),
       password: el('input', { type: 'password', autocomplete: 'current-password' }),
       dest: el('input', { type: 'text', placeholder: DEFAULT_DEST }),
+      cfId: el('input', { type: 'text', spellcheck: 'false', placeholder: 'CF-Access-Client-Id', autocomplete: 'off' }),
+      cfSecret: el('input', { type: 'password', placeholder: 'CF-Access-Client-Secret', autocomplete: 'off' }),
       progress: el('input', { type: 'checkbox', checked: true }),
       ask: el('select', {}, el('option', { value: 'ask' }, 'Ask me'), el('option', { value: 'smart' }, 'Use the furthest automatically')),
       sleep: el('input', { type: 'checkbox', checked: true }),
     };
+    const cfBox = el(
+      'details',
+      {},
+      el('summary', { style: 'cursor:pointer;margin:6px 0' }, 'Cloudflare Access (optional)'),
+      el('p', {}, 'If BookOrbit is behind Cloudflare Access, enter a service token (from a Service Auth policy). Clear the Client ID and save to turn it off.'),
+      row('Client ID', f.cfId),
+      row('Client Secret', f.cfSecret)
+    );
     const setupMsg = el('p', { class: 'cp-orbit-msg' });
     const shelfMsg = el('p', { class: 'cp-orbit-msg' });
     const bookMsg = el('p', { class: 'cp-orbit-msg' });
@@ -1615,7 +1780,9 @@
     let current = { path: null, bytes: null, bookId: null };
 
     const formConfig = () => {
-      const server = normalizeServer(f.server.value);
+      const cfId = f.cfId.value.trim();
+      const cfSecret = f.cfSecret.value.trim();
+      const server = normalizeServer(f.server.value, Boolean(cfId || cfSecret));
       const user = f.user.value.trim();
       const password = f.password.value;
       if (!server) throw userError('Enter the BookOrbit server address, for example http://192.168.1.50:3000.');
@@ -1623,10 +1790,26 @@
       if (!password && !(cfg && cfg.key)) throw userError('Enter your KOReader sync password.');
       const dest = f.dest.value.trim().replace(/\/+$/, '');
       if (dest && (!dest.startsWith('/') || dest.includes('..'))) throw userError('The download folder must be an absolute path like /Books/BookOrbit.');
-      return {
-        cfg: { server, user, key: password ? md5(password) : cfg.key, device_id: (cfg && cfg.device_id) || '', dest_dir: dest || DEFAULT_DEST },
-        password,
-      };
+      if (/[\x00-\x1f\x7f"]/.test(cfId) || /[\x00-\x1f\x7f"]/.test(cfSecret)) {
+        throw userError('The Cloudflare Access token cannot contain quotes or control characters.');
+      }
+      if (!cfId && cfSecret) throw userError('Enter the Cloudflare Access Client ID.');
+      let resolvedCfSecret = '';
+      if (cfId) {
+        if (cfSecret) resolvedCfSecret = cfSecret;
+        else if (cfg && cfg.cf_client_secret && cfg.cf_client_id === cfId) resolvedCfSecret = cfg.cf_client_secret;
+        else throw userError('Enter the Cloudflare Access Client Secret.');
+        if (/^http:\/\//i.test(server)) {
+          throw userError('Cloudflare Access requires an https:// server address so your service token is not sent in cleartext.');
+        }
+      }
+      const nextCfg = { server, user, key: password ? md5(password) : cfg.key, device_id: (cfg && cfg.device_id) || '', dest_dir: dest || DEFAULT_DEST };
+      if (cfId && resolvedCfSecret) {
+        nextCfg.cf_client_id = cfId;
+        nextCfg.cf_client_secret = resolvedCfSecret;
+        if (cfg && cfg.cf_kosync) nextCfg.cf_kosync = true;
+      }
+      return { cfg: nextCfg, password };
     };
 
     const requireConfig = () => {
@@ -1662,21 +1845,67 @@
     async function onSave() {
       try {
         const { cfg: next, password } = formConfig();
+        const ownedCf = Boolean(cfg && cfg.cf_kosync);
+        const clearingCf = hasCfAuth(cfg) && !hasCfAuth(next);
         say(setupMsg, 'Checking the login…');
-        await testConnection(boClient(api, next));
+        try {
+          await testConnection(boClient(api, next));
+        } catch (connErr) {
+          if (!clearingCf) throw connErr;
+          const stripped = {
+            server: cfg.server,
+            user: cfg.user,
+            key: cfg.key,
+            device_id: cfg.device_id || (await deviceId()),
+            dest_dir: cfg.dest_dir || DEFAULT_DEST,
+          };
+          await syncKosyncCfHeaders(stripped, ownedCf);
+          await writeJson(api, CONFIG_PATH, stripped);
+          await syncDeviceAuth(api, stripped);
+          cfg = secrets.cfg = stripped;
+          f.cfSecret.value = '';
+          f.cfSecret.placeholder = 'CF-Access-Client-Secret';
+          say(setupMsg, 'Cloudflare Access token removed from the reader. ' + connErr.message, 'ok');
+          return;
+        }
         next.device_id = next.device_id || (await deviceId());
+        let k = null;
+        if (f.progress.checked) {
+          k = await applyKosync(next, password, f.ask.value === 'ask', confirmFn, f.sleep.checked, ownedCf);
+          if (!k.declined) {
+            if (k.cfHeaders === 'set') next.cf_kosync = true;
+            else if (!hasCfAuth(next)) delete next.cf_kosync;
+          }
+        } else if (ownedCf) {
+          const syncState = await syncKosyncCfHeaders(next, ownedCf);
+          if (syncState === 'set') next.cf_kosync = true;
+          else if (!hasCfAuth(next)) delete next.cf_kosync;
+        }
         await writeJson(api, CONFIG_PATH, next);
         cfg = secrets.cfg = next;
         f.password.value = '';
         f.password.placeholder = 'Saved (leave empty to keep)';
+        f.cfSecret.value = '';
+        f.cfSecret.placeholder = hasCfAuth(next) ? 'Saved (leave empty to keep)' : 'CF-Access-Client-Secret';
+        await syncDeviceAuth(api, next);
         let text = 'Saved.';
-        if (f.progress.checked) {
-          const k = await applyKosync(next, password, f.ask.value === 'ask', confirmFn, f.sleep.checked);
+        if (k) {
           if (k.declined) text += ' The reader\'s progress sync was left unchanged.';
           else {
-            text += ' Reader progress sync now uses BookOrbit (binary matching, ' + (f.ask.value === 'ask' ? 'asks when positions differ' : 'furthest position wins') + ', clipping sync off).';
+            text +=
+              ' Reader progress sync now uses BookOrbit (binary matching, ' +
+              (f.ask.value === 'ask' ? 'asks when positions differ' : 'furthest position wins') +
+              ', clipping sync off' +
+              (k.cfHeaders === 'set' ? ', Cloudflare Access headers set' : '') +
+              ').';
             if (k.sleep === 'set' && f.sleep.checked) text += ' The position also syncs when the reader goes to sleep, unless BookOrbit is further ahead.';
             else if (k.sleep === 'unsupported' && f.sleep.checked) text += ' This CrossPoint version cannot sync the position at sleep yet, so use Sync progress.';
+            if (k.cfHeaders === 'unsupported') {
+              text += ' This CrossPoint version cannot send Cloudflare Access headers for progress sync; update CrossPoint to 2.0.0 or newer.';
+              log.add('WARN', 'save', 'Reader sync settings do not offer koHeader1/koHeader2 for Cloudflare Access.');
+            } else if (k.cfHeaders === 'declined') {
+              text += ' Existing custom headers on the reader\'s progress sync were kept.';
+            }
             if (k.passwordKept) text += ' Enter the password again to update it on the reader too.';
             if (k.skipped.length) {
               text += ' Not set on this firmware: ' + k.skipped.join(', ') + '.';
@@ -1877,6 +2106,7 @@
       row('KOReader sync username', f.user),
       row('KOReader sync password', f.password),
       row('Download folder', f.dest),
+      cfBox,
       row('Use BookOrbit for reading progress', f.progress),
       row('When positions differ', f.ask),
       row('Also sync the position when the reader sleeps', f.sleep),
@@ -1896,7 +2126,7 @@
       el('h3', {}, 'Updates and problems'),
       el('div', { class: 'setting-row' }, button('Check for updates', () => onCheckUpdate(true))),
       updateMsg,
-      el('p', {}, 'Errors and warnings are saved on the reader. To report a problem, download the log and attach it to a GitHub issue. The log leaves out your password, key, username and server address, but it does include book file paths and the start of any highlight that could not be synced.'),
+      el('p', {}, 'Errors and warnings are saved on the reader. To report a problem, download the log and attach it to a GitHub issue. The log leaves out your password, key, Cloudflare token, username and server address, but it does include book file paths and the start of any highlight that could not be synced.'),
       el('div', { class: 'setting-row' }, button('Download log', onDownloadLog), ' ', button('Report a problem', () => reportProblem(log)), ' ', button('Clear log', onClearLog)),
       logMsg
     );
@@ -1909,6 +2139,11 @@
           f.user.value = cfg.user || '';
           f.dest.value = cfg.dest_dir || '';
           if (cfg.key) f.password.placeholder = 'Saved (leave empty to keep)';
+          if (cfg.cf_client_id) {
+            f.cfId.value = cfg.cf_client_id;
+            if (cfg.cf_client_secret) f.cfSecret.placeholder = 'Saved (leave empty to keep)';
+            cfBox.setAttribute('open', '');
+          }
           const note = subPathWarning(cfg.server || '');
           if (note) say(setupMsg, note, 'error');
         }
@@ -1928,7 +2163,10 @@
           otherPath.style.display = '';
         }
         if (cfg) await deviceId();
-        if (cfg && cfg.server && cfg.key) await refreshShelves(cfg);
+        if (cfg && cfg.server && cfg.key) {
+          await syncDeviceAuth(api, cfg);
+          await refreshShelves(cfg);
+        }
       } catch (e) {
         fail(setupMsg, 'load', e);
       }
@@ -1961,9 +2199,13 @@
     syncHighlights,
     describeSync,
     boClient,
+    hasCfAuth,
     applyKosync,
+    syncKosyncCfHeaders,
     shelfLists,
     mergeShelves,
+    withDeviceAuth,
+    syncDeviceAuth,
     syncShelves,
     restoreShelves,
     describeShelves,
