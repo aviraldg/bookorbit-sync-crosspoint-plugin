@@ -50,7 +50,7 @@ function checkAnnotation(a) {
   check(a.pos1 === undefined || (typeof a.pos1 === 'string' && a.pos1.length <= 4000), 'pos1');
 }
 
-export function createBookOrbit({ user = 'reader', password = 'secret' } = {}) {
+export function createBookOrbit({ user = 'reader', password = 'secret', cfClientId = '', cfClientSecret = '', cfRedirect = '', cfRedirectAll = false } = {}) {
   const key = md5hex(password);
   const books = new Map(); // hash -> { bookId, annotations: Map<id, ann>, states: Map<deviceId, Map<id, state>> }
   const calls = [];
@@ -195,7 +195,26 @@ export function createBookOrbit({ user = 'reader', password = 'secret' } = {}) {
     const u = new URL(url);
     const path = u.pathname;
     calls.push({ method, path, query: u.search, headers, body: rawBody ? JSON.parse(rawBody) : undefined });
-    const authed = headers['x-auth-user'] === user && headers['x-auth-key'] === key;
+    const hdr = (name) => {
+      const k = Object.keys(headers || {}).find((x) => x.toLowerCase() === name.toLowerCase());
+      return k ? headers[k] : undefined;
+    };
+    if (cfClientId || cfClientSecret) {
+      const gotId = hdr('cf-access-client-id');
+      const gotSecret = hdr('cf-access-client-secret');
+      if (!gotId && !gotSecret && cfRedirect) {
+        const loc = cfRedirect === 'always' ? 'https://team.cloudflareaccess.com/cdn-cgi/access/login/bo.local' : cfRedirect;
+        return { status: 302, headers: [['Location', loc]], body: '' };
+      }
+      if (gotId !== cfClientId || gotSecret !== cfClientSecret) {
+        if (cfRedirect && (cfRedirectAll || cfRedirect === 'always')) {
+          const loc = cfRedirect === 'always' ? 'https://team.cloudflareaccess.com/cdn-cgi/access/login/bo.local' : cfRedirect;
+          return { status: 302, headers: [['Location', loc]], body: '' };
+        }
+        return { status: 403, body: '{"message":"Forbidden: Cloudflare Access"}' };
+      }
+    }
+    const authed = hdr('x-auth-user') === user && hdr('x-auth-key') === key;
     if (!path.startsWith('/api/v1/koreader/')) return { status: 404, body: '{"message":"Not Found"}' };
     if (!authed) return { status: 401, body: '{"message":"Unauthorized"}' };
     const body = rawBody ? JSON.parse(rawBody) : undefined;

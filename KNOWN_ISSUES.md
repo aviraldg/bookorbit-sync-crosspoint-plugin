@@ -89,16 +89,20 @@
 - **The update banner follows Plugin Hub.** The card reads the Hub's catalog, so a new release shows up there (and
   in Plugin Hub on the reader) only after the Hub refreshes, a few times a day. The check needs internet access;
   without it (for example in the reader's hotspot mode) the card stays quiet.
+- **After an update, open the web card once.** Replacing `device.json` drops collections, SmartScopes, and any
+  Cloudflare Access header templates until the web card is opened again (even offline, it puts both back from
+  `/.cp-orbit/`).
 - **The log only covers the web card.** Errors in the reader's own catalog, downloads and progress sync go to the
   firmware's serial port, which a plugin can't read. The report does show how many reading sessions are waiting to be
   sent, which is the visible sign that sending them fails.
-- **What the log contains.** It leaves out the password, key, username, server address and device ID. It does
-  contain book file paths and the start of highlights that couldn't be synced.
+- **What the log contains.** It leaves out the password, key, Cloudflare token (Client ID and Client Secret), username,
+  server address and device ID. It does contain book file paths and the start of highlights that couldn't be synced.
 
 ## Credentials
 
-`/.cp-orbit/config.json` holds the MD5 of the KOReader sync password. BookOrbit accepts it as the key. Plugins
-cannot use the firmware's protected credential storage, so use a dedicated sync login.
+`/.cp-orbit/config.json` holds the MD5 of the KOReader sync password (which BookOrbit accepts as the key) and, when
+configured, the Cloudflare Access service token (`cf_client_id` and `cf_client_secret`). Plugins cannot use the
+firmware's protected credential storage, so use a dedicated sync login and a dedicated service token.
 
 ## Relying on BookOrbit's KOReader API
 

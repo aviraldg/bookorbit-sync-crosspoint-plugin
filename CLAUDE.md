@@ -66,9 +66,9 @@ The plugin has two halves, because CrossPoint plugins cannot run code on the rea
   - `trapErrors` logs `error`/`unhandledrejection` events only when the stack or filename contains
     `name=cp-orbit&file=plugin.js`.
   - BookOrbit errors carry `err.request` (method, path without host, status, first 300 characters of the answer).
-- **Redaction:** `redact()` swaps `cfg.key`, `cfg.server` (origin, host, hostname), `cfg.user` (3 characters or more,
-  whole word) and the device ID for placeholders. It runs on every entry and again on the downloaded report
-  (`buildReport`), which never prints `/api/status` `serial`.
+- **Redaction:** `redact()` swaps `cfg.key`, `cfg.cf_client_secret`, `cfg.cf_client_id`, `cfg.server` (origin, host,
+  hostname), `cfg.user` (3 characters or more, whole word) and the device ID for placeholders. It runs on every entry and
+  again on the downloaded report (`buildReport`), which never prints `/api/status` `serial`.
 
 **Update notice** (`checkUpdate`): it reads the **Plugin Hub catalog** (`HUB_CATALOG`), not GitHub releases, so the
 banner never offers a version the Hub can't install yet. The result is cached in `/.cp-orbit/update.json` for a day.
@@ -77,12 +77,17 @@ Updating itself is Plugin Hub's bundle install, which updates `/plugins/cp-orbit
 `events.jsonl`.
 
 BookOrbit auth is header-only: `x-auth-user` plus `x-auth-key`, the MD5 of the KOReader-sync password. There is no
-token flow, so `device.json` has no `token`/`auth` block.
+token flow, so `device.json` has no `token`/`auth` block. When optional Cloudflare Access Service Token credentials
+(`cf_client_id`, `cf_client_secret`) are saved, `boClient` sends `CF-Access-Client-Id` / `CF-Access-Client-Secret`,
+`syncDeviceAuth` / `withDeviceAuth` manages `{cfg.cf_client_id}` / `{cfg.cf_client_secret}` header templates in
+`device.json` (kept out of the shipped `device.json` so non-Cloudflare readers don't send empty headers, and restored
+on card load after updates), and `applyKosync` populates `koHeader1Name`/`koHeader1Value` and
+`koHeader2Name`/`koHeader2Value`.
 
 **User data lives in `/.cp-orbit/` on the SD card**, never in the plugin folder, so replacing the folder on update
 keeps it:
-- `config.json`: `server`, `user`, `key`, `device_id`, `dest_dir`. `device.json` points `config.file` at this
-  absolute path.
+- `config.json`: `server`, `user`, `key`, `device_id`, `dest_dir`, and optional `cf_client_id`, `cf_client_secret`.
+  `device.json` points `config.file` at this absolute path.
 - `shelves.json`: the last synced catalog lists.
   - **What `syncShelves` writes:** it runs on every card load and after Save, and writes libraries,
     `Collection · …` and `SmartScope · …` lists into `device.json`, marked `"shelf": true`. It hides
@@ -107,6 +112,8 @@ keeps it:
 | `koSyncBehavior` | Ask (0) or Smart (1) |
 | `koSyncClippings` | Off (0) |
 | `koSyncOnSleep` | On (1) or Off (0), from the card's checkbox, set only when the firmware offers it (after 2.0.0) |
+| `koHeader1Name` / `koHeader1Value` | `CF-Access-Client-Id` / `cf_client_id` (when Cloudflare Access is set; cleared if removed) |
+| `koHeader2Name` / `koHeader2Value` | `CF-Access-Client-Secret` / `cf_client_secret` (when Cloudflare Access is set; cleared if removed) |
 
 Enum values are firmware indices. Off/On settings come back from `GET /api/settings` as `type: "toggle"` with no
 `options` array. An earlier bug skipped them because of that, which left clipping sync on and made Sync progress fail.

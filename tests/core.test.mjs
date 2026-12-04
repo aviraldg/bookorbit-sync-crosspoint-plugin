@@ -530,3 +530,198 @@ test('card: a server under a sub-path is told downloads will fail, while browsin
   assert.match(setupMsg(), /Saved\..*Books can't be downloaded from the reader's catalog at this address/);
   assert.equal(reader.readJson('/.cp-orbit/config.json').server, 'https://example.com/proxy/bookorbit', 'still saved: everything else works');
 });
+
+// ------------------------------------------------------------ Cloudflare Access
+
+const CF_CFG = { ...CFG, cf_client_id: 'cf-id-123.access', cf_client_secret: 'cf-sec-456' };
+
+test('client: sends Cloudflare Access service token on relay and fetchToSd, and explains 302/403 failures', async () => {
+  const bookorbit = createBookOrbit({
+    cfClientId: CF_CFG.cf_client_id,
+    cfClientSecret: CF_CFG.cf_client_secret,
+    cfRedirect: 'https://team.cloudflareaccess.com/cdn-cgi/access/login/bo.local',
+  });
+  bookorbit.catalog.books = Array.from({ length: 900 }, (_, i) => ({ id: i + 1, title: 'Book number ' + i, authors: ['Author'], formats: ['epub'] }));
+  const reader = fakeReader({ bookorbit });
+  const { lib: plugin } = loadPlugin(reader);
+
+  const bo = plugin.boClient(reader.api, CF_CFG);
+  const auth = await bo.get('/api/v1/koreader/users/auth');
+  assert.equal(auth.username, 'reader');
+  assert.equal(reader.relays[0].headers['CF-Access-Client-Id'], CF_CFG.cf_client_id);
+  assert.equal(reader.relays[0].headers['CF-Access-Client-Secret'], CF_CFG.cf_client_secret);
+
+  // Over 64KB falls back to /api/fetch and still carries Cloudflare Access headers.
+  const page = await bo.get('/api/v1/koreader/plugin/catalog/books?page=1&size=20');
+  assert.equal(page.items.length, 900);
+
+  // Missing token hitting a Cloudflare Access redirect explains how to set it up.
+  await assert.rejects(plugin.boClient(reader.api, CFG).get('/api/v1/koreader/users/auth'), /behind Cloudflare Access.*Client ID and Client Secret/);
+
+  // Wrong token hitting a Cloudflare Access redirect reminds about Service Auth policy.
+  const redirectAlways = createBookOrbit({
+    cfClientId: CF_CFG.cf_client_id,
+    cfClientSecret: CF_CFG.cf_client_secret,
+    cfRedirect: 'https://team.cloudflareaccess.com/cdn-cgi/access/login/bo.local',
+    cfRedirectAll: true,
+  });
+  const r2 = fakeReader({ bookorbit: redirectAlways });
+  await assert.rejects(loadPlugin(r2).lib.boClient(r2.api, { ...CF_CFG, cf_client_secret: 'bad' }).get('/api/v1/koreader/users/auth'), /Service Auth action/);
+
+  // 403 rejection appends Cloudflare Access guidance.
+  await assert.rejects(plugin.boClient(reader.api, { ...CF_CFG, cf_client_secret: 'bad' }).get('/api/v1/koreader/users/auth'), /If the server is behind Cloudflare Access/);
+});
+
+test('KOSync: manages Cloudflare Access headers in koHeader1/koHeader2 safely', async () => {
+  const reader = fakeReader({ bookorbit: createBookOrbit() });
+  const { lib: plugin } = loadPlugin(reader);
+
+  const setRes = await plugin.applyKosync(CF_CFG, 'secret', true, () => true);
+  assert.equal(setRes.cfHeaders, 'set');
+  assert.equal(reader.settingsPosts[0].koHeader1Name, 'CF-Access-Client-Id');
+  assert.equal(reader.settingsPosts[0].koHeader1Value, CF_CFG.cf_client_id);
+  assert.equal(reader.settingsPosts[0].koHeader2Name, 'CF-Access-Client-Secret');
+  assert.equal(reader.settingsPosts[0].koHeader2Value, CF_CFG.cf_client_secret);
+
+  // Disabling Cloudflare Access clears previously written CF-Access headers.
+  const clrRes = await plugin.applyKosync(CFG, '', false, () => true);
+  assert.equal(clrRes.cfHeaders, 'cleared');
+  assert.equal(reader.settingsPosts[1].koHeader1Name, '');
+  assert.equal(reader.settingsPosts[1].koHeader1Value, '');
+  assert.equal(reader.settingsPosts[1].koHeader2Name, '');
+  assert.equal(reader.settingsPosts[1].koHeader2Value, '');
+
+  // Unrelated custom headers are preserved when Cloudflare Access is off.
+  reader.settings.koHeader1Name.value = 'X-Custom';
+  reader.settings.koHeader1Value.value = 'keep-me';
+  const keepRes = await plugin.applyKosync(CFG, '', false, () => true);
+  assert.equal(keepRes.cfHeaders, 'none');
+  assert.equal('koHeader1Name' in reader.settingsPosts[2], false);
+
+  // Turning Cloudflare Access on asks before overwriting unrelated custom headers.
+  const declined = await plugin.applyKosync(CF_CFG, '', false, () => false);
+  assert.equal(declined.cfHeaders, 'declined');
+  assert.equal('koHeader1Name' in reader.settingsPosts[3], false);
+  assert.equal(reader.settings.koHeader1Name.value, 'X-Custom');
+
+  const accepted = await plugin.applyKosync(CF_CFG, '', false, () => true);
+  assert.equal(accepted.cfHeaders, 'set');
+  assert.equal(reader.settings.koHeader1Name.value, 'CF-Access-Client-Id');
+
+  // Pre-2.0.0 firmware without koHeader1/koHeader2 reports unsupported.
+  delete reader.settings.koHeader1Name;
+  delete reader.settings.koHeader1Value;
+  delete reader.settings.koHeader2Name;
+  delete reader.settings.koHeader2Value;
+  const unsupported = await plugin.applyKosync(CF_CFG, '', false, () => true);
+  assert.equal(unsupported.cfHeaders, 'unsupported');
+});
+
+test('device.json: withDeviceAuth respects 8KB limit with shelves, and card load restores both offline', async () => {
+  const { lib: plugin } = loadPlugin(fakeReader());
+  const many = plugin.shelfLists([], Array.from({ length: 200 }, (_, i) => ({ id: String(i), title: 'Shelf ' + i })), []);
+  const packed = plugin.mergeShelves(JSON.parse(DEVICE_JSON), many).device;
+  const withCf = plugin.withDeviceAuth(packed, true);
+  assert.ok(new TextEncoder().encode(JSON.stringify(withCf)).length <= 8000, 'adding Cloudflare headers stays within 8KB');
+  assert.equal(withCf.browse.headers['CF-Access-Client-Id'], '{cfg.cf_client_id}');
+
+  // After a Plugin Hub update replaces device.json while BookOrbit is unreachable, opening the card restores both CF headers and shelves.
+  const unreachable = { handle: () => ({ status: 0, body: '' }) };
+  const reader = fakeReader({
+    bookorbit: unreachable,
+    files: {
+      [PLUGIN_DIR + '/device.json']: DEVICE_JSON,
+      '/.cp-orbit/config.json': JSON.stringify(CF_CFG),
+      '/.cp-orbit/shelves.json': JSON.stringify({ lists: [{ title: 'Collection · Classics', url: '{cfg.server}/x?page={page}&size={limit}', shelf: true }] }),
+    },
+  });
+  const { registered, document } = loadPlugin(reader);
+  const container = document.getElementById('c');
+  await registered[0](container, reader.api);
+  const dev = reader.readJson(PLUGIN_DIR + '/device.json');
+  assert.equal(dev.browse.headers['CF-Access-Client-Id'], '{cfg.cf_client_id}');
+  assert.equal(dev.download.headers['CF-Access-Client-Secret'], '{cfg.cf_client_secret}');
+  assert.equal(dev.events['reader.session'].request.headers['CF-Access-Client-Id'], '{cfg.cf_client_id}');
+  assert.ok(dev.browse.lists.some((l) => l.title === 'Collection · Classics'));
+});
+
+test('card: configures, updates, validates and clears Cloudflare Access tokens', async () => {
+  const bookorbit = createBookOrbit({ cfClientId: CF_CFG.cf_client_id, cfClientSecret: CF_CFG.cf_client_secret });
+  const reader = fakeReader({ bookorbit, files: { [PLUGIN_DIR + '/device.json']: DEVICE_JSON } });
+  const { lib: plugin, registered, document } = loadPlugin(reader);
+  const container = document.getElementById('c');
+  await registered[0](container, reader.api);
+
+  const inputs = container.querySelectorAll('input');
+  const saveBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Save');
+  const setupMsg = () => container.querySelector('.cp-orbit-msg').textContent;
+  const clickSave = () => saveBtn.dispatchEvent(new document.defaultView.Event('click'));
+
+  // Rejects quotes in token fields without logging.
+  inputs[0].value = 'http://bo.local:3000';
+  inputs[1].value = 'reader';
+  inputs[2].value = 'secret';
+  inputs[4].value = 'bad"id';
+  inputs[5].value = CF_CFG.cf_client_secret;
+  clickSave();
+  await waitFor(() => /cannot contain quotes/.test(setupMsg()));
+  assert.equal(reader.sd.has(plugin.LOG_PATH), false, 'validation error not logged');
+
+  // Saves valid Cloudflare Access config.
+  inputs[4].value = CF_CFG.cf_client_id;
+  inputs[5].value = CF_CFG.cf_client_secret;
+  clickSave();
+  await waitFor(() => /Saved\./.test(setupMsg()));
+  assert.match(setupMsg(), /Cloudflare Access headers set/);
+  assert.equal(inputs[5].value, '', 'secret input cleared after save');
+  assert.equal(inputs[5].getAttribute('placeholder'), 'Saved (leave empty to keep)');
+
+  const savedCfg = reader.readJson('/.cp-orbit/config.json');
+  assert.equal(savedCfg.cf_client_id, CF_CFG.cf_client_id);
+  assert.equal(savedCfg.cf_client_secret, CF_CFG.cf_client_secret);
+
+  const devText = reader.readText(PLUGIN_DIR + '/device.json');
+  assert.equal(devText.includes(CF_CFG.cf_client_secret), false, 'raw secret never written to device.json');
+  assert.equal(devText.includes('{cfg.cf_client_secret}'), true);
+  assert.equal(reader.settings.koHeader1Name.value, 'CF-Access-Client-Id');
+  assert.equal(reader.settings.koHeader2Value.value, CF_CFG.cf_client_secret);
+
+  // Re-saving with blank secret keeps existing secret when Client ID is unchanged.
+  inputs[5].value = '';
+  clickSave();
+  await waitFor(() => /Enter the password again/.test(setupMsg()));
+  assert.equal(reader.readJson('/.cp-orbit/config.json').cf_client_secret, CF_CFG.cf_client_secret);
+
+  // Changing Client ID without entering a new secret asks for the secret (not logged).
+  inputs[4].value = 'other-id.access';
+  clickSave();
+  await waitFor(() => /Enter the Cloudflare Access Client Secret/.test(setupMsg()));
+  assert.equal(reader.sd.has(plugin.LOG_PATH), false);
+
+  // Clearing Client ID removes Cloudflare Access from config, device.json, and KOSync settings.
+  const openBo = createBookOrbit();
+  const r2 = fakeReader({
+    bookorbit: openBo,
+    files: {
+      [PLUGIN_DIR + '/device.json']: reader.readText(PLUGIN_DIR + '/device.json'),
+      '/.cp-orbit/config.json': JSON.stringify(savedCfg),
+    },
+    settings: reader.settings,
+  });
+  const app2 = loadPlugin(r2);
+  const c2 = app2.document.getElementById('c');
+  await app2.registered[0](c2, r2.api);
+  const in2 = c2.querySelectorAll('input');
+  assert.equal(in2[4].value, CF_CFG.cf_client_id);
+  in2[4].value = '';
+  Array.from(c2.querySelectorAll('button')).find((b) => b.textContent === 'Save').dispatchEvent(new app2.document.defaultView.Event('click'));
+  await waitFor(() => /Saved\./.test(c2.querySelector('.cp-orbit-msg').textContent));
+  const clearedCfg = r2.readJson('/.cp-orbit/config.json');
+  assert.equal('cf_client_id' in clearedCfg, false);
+  assert.equal('cf_client_secret' in clearedCfg, false);
+  const clearedDev = r2.readJson(PLUGIN_DIR + '/device.json');
+  assert.equal('CF-Access-Client-Id' in clearedDev.browse.headers, false);
+  assert.equal('CF-Access-Client-Id' in clearedDev.events['reader.session'].request.headers, false);
+  assert.equal(r2.settings.koHeader1Name.value, '');
+  assert.equal(r2.settings.koHeader2Value.value, '');
+});

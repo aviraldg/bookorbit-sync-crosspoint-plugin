@@ -23,7 +23,10 @@ SET UP (once)
    shows under File Transfer, then the Plugins tab.
 2. In the BookOrbit card enter your server address and your BookOrbit
    KOReader sync login (BookOrbit web: Settings > KOReader), then Save.
-   Save also sets the reader's progress sync to BookOrbit.
+   If BookOrbit is behind Cloudflare Access, also open Cloudflare Access
+   (optional) and enter a service token (Client ID and Client Secret, using
+   a Service Auth policy). Save also sets the reader's progress sync and
+   Cloudflare headers for BookOrbit.
 3. Leave File Transfer. No restart is needed.
 
 SYNC READING PROGRESS
@@ -63,8 +66,8 @@ settings are kept in /.cp-orbit on the SD card.
 PROBLEMS
 The web card keeps a problem log. Under Updates and problems, press
 Download log, then Report a problem, and attach the file to the GitHub
-issue that opens. The log leaves out your password, key, username and
-server address.
+issue that opens. The log leaves out your password, key, Cloudflare token,
+username and server address.
 
 Help and known issues:
 github.com/ngocmanh1609/bookorbit-sync-crosspoint-plugin

@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { PAYLOAD } from './helpers.mjs';
+import { PAYLOAD, fakeReader, loadPlugin, plain } from './helpers.mjs';
 import { createBookOrbit, checkPageStats, md5hex } from './mock-bookorbit.mjs';
 
 const device = JSON.parse(readFileSync(PAYLOAD + 'device.json', 'utf8'));
@@ -14,15 +14,15 @@ const CFG = { server: 'http://bo.local:3000', user: 'reader', key: md5hex('secre
 // Firmware urlEncodeQuery: everything except letters, digits and -_.~
 const encodeQuery = (s) => Array.from(new TextEncoder().encode(String(s)), (b) => (/[A-Za-z0-9\-_.~]/.test(String.fromCharCode(b)) ? String.fromCharCode(b) : '%' + b.toString(16).toUpperCase().padStart(2, '0'))).join('');
 
-function render(template, vars) {
+function render(template, vars, cfg = CFG) {
   return template.replace(/\{([a-zA-Z_][\w.]*)\}/g, (whole, name) => {
-    if (name.startsWith('cfg.')) return CFG[name.slice(4)] ?? whole;
+    if (name.startsWith('cfg.')) return cfg[name.slice(4)] ?? whole;
     if (name.endsWith('_enc')) return encodeQuery(vars[name.slice(0, -4)] ?? '');
     if (name === 'query') return encodeQuery(vars.query ?? '');
     return name in vars ? String(vars[name]) : whole;
   });
 }
-const renderHeaders = (h, vars) => Object.fromEntries(Object.entries(h || {}).map(([k, v]) => [k, render(v, vars)]));
+const renderHeaders = (h, vars, cfg = CFG) => Object.fromEntries(Object.entries(h || {}).map(([k, v]) => [k, render(v, vars, cfg)]));
 // The firmware percent-encodes spaces, controls and non-ASCII bytes in a URL before sending.
 const finishUrl = (u) => Array.from(new TextEncoder().encode(u), (b) => (b <= 0x20 || b >= 0x7f ? '%' + b.toString(16).toUpperCase() : String.fromCharCode(b))).join('');
 const at = (obj, path) => (path === '' ? obj : path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj));
@@ -106,4 +106,39 @@ test('reader.session becomes a valid page-stats upload, including the edge value
     const r = bo.handle('POST', render(handler.request.url, vars), renderHeaders(handler.request.headers, vars), body);
     assert.equal(r.status, 200, r.body);
   }
+});
+
+test('with Cloudflare Access enabled, device.json renders valid CF-Access headers on catalog, download and session requests', () => {
+  const { lib } = loadPlugin(fakeReader());
+  const cfDevice = plain(lib.withDeviceAuth(device, true));
+  const cfCfg = { ...CFG, cf_client_id: 'id-123.access', cf_client_secret: 'sec-456' };
+  const bo = createBookOrbit({ cfClientId: cfCfg.cf_client_id, cfClientSecret: cfCfg.cf_client_secret });
+
+  for (const m of JSON.stringify(cfDevice).matchAll(/\{cfg\.([a-zA-Z0-9_]+)\}/g)) {
+    assert.match(pluginJs, new RegExp('\\b' + m[1] + '\\b'), 'card writes config key ' + m[1]);
+  }
+  assert.equal(JSON.stringify(cfDevice).includes(cfCfg.cf_client_secret), false, 'never writes raw secret to device.json');
+
+  const vars = { page: 1, limit: cfDevice.browse.page_size, query: 'alpha' };
+  const browseHeaders = renderHeaders(cfDevice.browse.headers, vars, cfCfg);
+  const listsHeaders = renderHeaders(cfDevice.browse.lists_headers, vars, cfCfg);
+  get(bo, render(cfDevice.browse.lists_url, vars, cfCfg), listsHeaders);
+  for (const l of cfDevice.browse.lists) get(bo, render(l.url, vars, cfCfg), browseHeaders);
+  get(bo, render(cfDevice.browse.search.url, vars, cfCfg), browseHeaders);
+
+  const item = bo.catalog.books[0];
+  get(bo, render(cfDevice.download.url, { id: item.id }, cfCfg), renderHeaders(cfDevice.download.headers, { id: item.id }, cfCfg));
+
+  const evVars = { 'event.document': 'f'.repeat(32), 'event.start_time': 1767225600, 'event.end_time': 1767226200, 'event.duration_seconds': 600, 'event.start_progress_bp': 120, 'event.end_progress_bp': 455 };
+  const ev = cfDevice.events['reader.session'].request;
+  const evRes = bo.handle('POST', render(ev.url, evVars, cfCfg), renderHeaders(ev.headers, evVars, cfCfg), render(ev.body, evVars, cfCfg));
+  assert.equal(evRes.status, 200, evRes.body);
+
+  // Without or with wrong Cloudflare headers, the mock server rejects with 403.
+  const badRes = bo.handle('GET', finishUrl(render(cfDevice.browse.lists[0].url, vars, cfCfg)), renderHeaders(device.browse.headers, vars, CFG), '');
+  assert.equal(badRes.status, 403);
+  const wrongRes = bo.handle('GET', finishUrl(render(cfDevice.browse.lists[0].url, vars, cfCfg)), renderHeaders(cfDevice.browse.headers, vars, { ...cfCfg, cf_client_secret: 'wrong' }), '');
+  assert.equal(wrongRes.status, 403);
+
+  assert.deepEqual(plain(lib.withDeviceAuth(cfDevice, false)), device, 'removing Cloudflare headers restores original device.json');
 });

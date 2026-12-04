@@ -113,18 +113,20 @@ You can also do the same by hand in the reader's web page, on the **File Manager
 1. On the reader, open **File Transfer**. Then open the address it shows in a browser on the same Wi-Fi.
 2. Go to the **Plugins** tab and find the **BookOrbit** card.
 3. Enter the server address (for example `http://192.168.1.50:3000`) and your KOReader sync username and password.
-   Press **Test connection**, then **Save**. Use BookOrbit's address at the root of a host: behind a proxy under a
-   path such as `https://example.com/bookorbit`, catalog downloads fail (see
-   [Troubleshooting](#troubleshooting)).
+   If BookOrbit is behind **Cloudflare Access**, open **Cloudflare Access (optional)** and enter a Zero Trust service
+   token (**Client ID** and **Client Secret**, backed by a **Service Auth** policy). Press **Test connection**, then
+   **Save**. Use BookOrbit's address at the root of a host: behind a proxy under a path such as
+   `https://example.com/bookorbit`, catalog downloads fail (see [Troubleshooting](#troubleshooting)).
 
 That's all. **Save** does two things:
 
 - It stores your settings in `/.cp-orbit/config.json` on the SD card. Only the MD5 hash of the password is kept
-  there; BookOrbit accepts it as the key.
+  there; BookOrbit accepts it as the key. If you entered a Cloudflare Access service token, it also adds the
+  `CF-Access-Client-Id` and `CF-Access-Client-Secret` template headers to the reader's catalog and session requests.
 - It points the reader's own progress sync at BookOrbit: server `<your server>/api/v1/koreader`, matching
-  **Binary**, the conflict choice you picked, and CrossPoint's clipping sync **off**. BookOrbit doesn't support that
-  clipping sync; highlights go through the card instead. If the reader already syncs with another server, the card
-  asks before replacing it.
+  **Binary**, the conflict choice you picked, and CrossPoint's clipping sync **off** (plus your Cloudflare Access
+  headers on CrossPoint 2.0.0 or newer). BookOrbit doesn't support that clipping sync; highlights go through the card
+  instead. If the reader already syncs with another server, the card asks before replacing it.
 
 <p align="center">
   <img src="docs/images/web-card.png" alt="The full BookOrbit card on the reader's Plugins page" width="560">
@@ -240,6 +242,7 @@ rating**.
 | Server | Your BookOrbit address. `http://` is added if you leave it out. |
 | KOReader sync username / password | Your BookOrbit KOReader sync login. After saving, leave the password empty to keep it. |
 | Download folder | Where catalog downloads go. Default `/Books/BookOrbit`. |
+| Cloudflare Access (optional) | Zero Trust service token **Client ID** (`CF-Access-Client-Id`) and **Client Secret** (`CF-Access-Client-Secret`). Clear the Client ID and save to turn it off. |
 | Use BookOrbit for reading progress | When ticked, **Save** also sets up the reader's progress sync. |
 | When positions differ | **Ask me**, or **Use the furthest automatically**. |
 | Also sync the position when the reader sleeps | On a CrossPoint version with **Sync on sleep** (newer than 2.0.0), **Save** turns it on or off to match. |
@@ -274,8 +277,10 @@ Either way, **no restart is needed** on CrossPoint 2.0.0, because the reader rea
 them. If you copied the files over Wi-Fi, just leave File Transfer. Reload the web page if it was open.
 
 Your settings, sync state and problem log live in `/.cp-orbit/`, outside the plugin folder, so you never re-enter
-them. Until you next open the card, the catalog shows your libraries but not your collections or SmartScopes. Opening
-the card puts them back. Deleting `/.cp-orbit/` resets the plugin.
+them. Until you next open the card, the catalog shows your libraries but not your collections or SmartScopes (and, if
+you use Cloudflare Access, catalog and session requests wait for the card to re-add the Cloudflare headers to
+`device.json`; progress sync keeps working throughout). Opening the card puts them back. Deleting `/.cp-orbit/` resets
+the plugin.
 
 ## Reporting a problem
 
@@ -285,9 +290,10 @@ The card saves its errors and warnings to `/.cp-orbit/logs/cp-orbit.log` on the 
 2. Press **Report a problem**. A new GitHub issue opens with your versions filled in.
 3. Describe what happened, and drag the log file into the issue.
 
-The log leaves out your password, key, username, server address and device ID. It does include book file paths and
-the start of any highlight that couldn't be synced, so read it before posting. Problems on the reader itself
-(catalog, downloads, progress sync) only reach the reader's serial port, not this log, so describe those in the issue.
+The log leaves out your password, key, Cloudflare token (Client ID and Client Secret), username, server address and
+device ID. It does include book file paths and the start of any highlight that couldn't be synced, so read it before
+posting. Problems on the reader itself (catalog, downloads, progress sync) only reach the reader's serial port, not
+this log, so describe those in the issue.
 
 ## Troubleshooting
 
@@ -299,6 +305,7 @@ the start of any highlight that couldn't be synced, so read it before posting. P
 | **"Sync complete" at sleep, but my position didn't sync** | That message is **"BookOrbit: reading time sent"**: only your reading time went out. On CrossPoint 2.0.0 the position syncs only with **Sync progress**. Newer CrossPoint versions add Sync on sleep; see [Reading progress](#reading-progress). |
 | The Picco isn't in BookOrbit's **Devices** list | That list only shows devices that have uploaded a position. Use **Sync progress** and choose **Upload local progress**. The reader appears as **"CrossPoint"**, a name fixed in the firmware. |
 | The catalog shows an error | Set up the card first, and check that the reader can reach the server address. |
+| Cloudflare Access redirects to sign-in or returns 403 | Enter a service token (**Client ID** and **Client Secret**) under **Cloudflare Access (optional)** and make sure your Cloudflare Access policy action is **Service Auth** (not **Allow**). |
 | Browsing works but downloads fail, behind a proxy under a path | BookOrbit's download links start at the server root, so the reader requests them without your path. Serve BookOrbit at the root of a host (for example a subdomain), or have the proxy also send `/api/v1/koreader/plugin/catalog/files/` at the root of the public host to BookOrbit. |
 | A collection or SmartScope is missing, or all of them after an update | Open the card's web page once; it updates the lists. Empty ones (no books) are hidden. |
 | No reading sessions in BookOrbit | The folder must be `/plugins/cp-orbit`. After installing, open **Home → Plugins** once (or restart the reader), and make sure the reader shows the correct time. |
@@ -316,10 +323,11 @@ A plugin also can't restart the reader, and an update doesn't need a restart. Al
 
 ## Security
 
-- The SD card holds the MD5 hash of your KOReader sync password, which BookOrbit accepts as the key. Use a dedicated
-  sync login, and `https` or a trusted network.
+- The SD card (`/.cp-orbit/config.json`) holds the MD5 hash of your KOReader sync password (which BookOrbit accepts as
+  the key) and, if used, your Cloudflare Access service token (`cf_client_id` and `cf_client_secret`). Use a dedicated
+  sync login, a dedicated service token, and `https` or a trusted network.
 - The plain password is only handed to the reader's own (obfuscated) credential store. The plugin never writes it
-  anywhere.
+  anywhere. The reader also stores the Cloudflare service token in its obfuscated progress-sync header settings.
 
 ## Development
 
