@@ -111,7 +111,7 @@ test('reader.session becomes a valid page-stats upload, including the edge value
 test('with Cloudflare Access enabled, device.json renders valid CF-Access headers on catalog, download and session requests', () => {
   const { lib } = loadPlugin(fakeReader());
   const cfDevice = plain(lib.withDeviceAuth(device, true));
-  const cfCfg = { ...CFG, cf_client_id: 'id-123.access', cf_client_secret: 'sec-456' };
+  const cfCfg = { ...CFG, server: 'https://bo.local:3000', cf_client_id: 'id-123.access', cf_client_secret: 'sec-456' };
   const bo = createBookOrbit({ cfClientId: cfCfg.cf_client_id, cfClientSecret: cfCfg.cf_client_secret });
 
   for (const m of JSON.stringify(cfDevice).matchAll(/\{cfg\.([a-zA-Z0-9_]+)\}/g)) {

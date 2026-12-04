@@ -239,10 +239,10 @@ rating**.
 
 | Control | What it does |
 |---|---|
-| Server | Your BookOrbit address. `http://` is added if you leave it out. |
+| Server | Your BookOrbit address. `http://` is added if you leave it out (or `https://` when Cloudflare Access is filled in). |
 | KOReader sync username / password | Your BookOrbit KOReader sync login. After saving, leave the password empty to keep it. |
 | Download folder | Where catalog downloads go. Default `/Books/BookOrbit`. |
-| Cloudflare Access (optional) | Zero Trust service token **Client ID** (`CF-Access-Client-Id`) and **Client Secret** (`CF-Access-Client-Secret`). Clear the Client ID and save to turn it off. |
+| Cloudflare Access (optional) | Zero Trust service token **Client ID** (`CF-Access-Client-Id`) and **Client Secret** (`CF-Access-Client-Secret`). Requires an `https://` server address. Clear the Client ID and save to remove the token from the reader (even if the server still blocks unauthenticated requests). |
 | Use BookOrbit for reading progress | When ticked, **Save** also sets up the reader's progress sync. |
 | When positions differ | **Ask me**, or **Use the furthest automatically**. |
 | Also sync the position when the reader sleeps | On a CrossPoint version with **Sync on sleep** (newer than 2.0.0), **Save** turns it on or off to match. |

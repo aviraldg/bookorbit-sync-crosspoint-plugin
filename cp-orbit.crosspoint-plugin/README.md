@@ -60,8 +60,10 @@ UPDATING
 On the reader: Home > Plugins > Plugin Hub > BookOrbit > Update. (No
 Plugin Hub yet? Home > Plugins > Plugin Hub > Install.) The web card
 shows a banner when an update is ready. Or copy the new cp-orbit folder
-over the old one after using Sync progress. No restart is needed. Your
-settings are kept in /.cp-orbit on the SD card.
+over the old one after using Sync progress. Open the web card once after
+updating to restore collections, SmartScopes and any Cloudflare Access
+headers. No restart is needed. Your settings are kept in /.cp-orbit on
+the SD card.
 
 PROBLEMS
 The web card keeps a problem log. Under Updates and problems, press
